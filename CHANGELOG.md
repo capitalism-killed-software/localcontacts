@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (1.1)
+## 1.1.0 (2026-12-10)
 
 Everything can now be done from the book, without a terminal.
 
@@ -48,6 +48,7 @@ Everything can now be done from the book, without a terminal.
 - Reads of the API (exports, cards, photos, the names list) are refused when the browser says
   another site, or another app on this computer, asked for them.
 - The service worker no longer handles requests to other sites.
+- Next.js 16.4.6, which fixes the moderate advisories reported against 16.4.3.
 
 **Updating and Docker**
 - `npm run app` and the Windows launcher install and build again after an update (they used
