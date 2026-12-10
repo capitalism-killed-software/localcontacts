@@ -1,99 +1,46 @@
 'use client';
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
-import { useRef, useState } from 'react';
-import { FIELD_LABELS, MAPPABLE, type FieldMap, type MappableField } from '@/lib/import/fields';
+import { useActionState, useRef, useState } from 'react';
+import { backupAction, type BackupResult } from '@/app/actions';
+import { FIELD_LABELS, MAPPABLE } from '@/lib/import/fields';
 import type { ImportReport } from '@/lib/import/run';
 import { normalizeTag, tagProblem } from '@/lib/import/tags';
+import { fileSize } from '@/lib/format';
+import { keyOf, useImportRun } from './useImportRun';
 
 // The import sheet on the right page: choose or drop export files, see what
 // the importer makes of them (a dry run, nothing written), then import.
 
-type Phase = 'idle' | 'checking' | 'checked' | 'importing' | 'done' | 'error';
-
-const keyOf = (f: File) => `${f.name}:${f.size}`;
-
 const contacts = (n: number) => `${n.toLocaleString()} contact${n === 1 ? '' : 's'}`;
 
-const kb = (n: number) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
-export default function ImportPanel({ doneHref }: { doneHref: string }) {
-  const router = useRouter();
+export default function ImportPanel({
+  doneHref,
+  backupsHref,
+  tidyHref,
+  guideHref,
+  sampleCount = 0,
+}: {
+  doneHref: string;
+  backupsHref: string;
+  tidyHref: string;
+  guideHref: string;
+  sampleCount?: number;
+}) {
   const input = useRef<HTMLInputElement>(null);
-  const [files, setFiles] = useState<File[]>([]);
   const [source, setSource] = useState('');
-  const [phase, setPhase] = useState<Phase>('idle');
-  const [report, setReport] = useState<ImportReport | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
-  // Column choices for generic CSVs, by file; and which files show them.
-  const [maps, setMaps] = useState<Record<string, FieldMap>>({});
-  const [mapOpen, setMapOpen] = useState<Record<string, boolean>>({});
-
-  async function send(list: File[], apply: boolean, mapsNow: Record<string, FieldMap> = maps) {
-    setError(null);
-    setPhase(apply ? 'importing' : 'checking');
-    const form = new FormData();
-    list.forEach((f, i) => {
-      form.append('file', f, f.name);
-      const m = mapsNow[keyOf(f)];
-      if (m && Object.keys(m).length) form.append(`map:${i}`, JSON.stringify(m));
-    });
-    if (source.trim()) form.append('source', source.trim());
-    if (apply) form.append('apply', '1');
-    try {
-      const res = await fetch('/api/import', { method: 'POST', body: form });
-      const body = await res.json();
-      if (!res.ok) throw new Error(body.error ?? `Import failed (${res.status})`);
-      setReport(body as ImportReport);
-      // Open the column choices for any CSV whose name column couldn't be guessed.
-      const r = body as ImportReport;
-      setMapOpen((open) => {
-        const next = { ...open };
-        r.files.forEach((fr, i) => {
-          if (!fr.ok && fr.headers?.length && list[i]) next[keyOf(list[i])] = true;
-        });
-        return next;
-      });
-      if (apply && (body as ImportReport).applied) {
-        setPhase('done');
-        router.refresh();
-      } else setPhase('checked');
-    } catch (e) {
-      setError((e as Error).message);
-      setPhase('error');
-    }
-  }
-
-  function add(chosen: FileList | null) {
-    if (!chosen || chosen.length === 0) return;
-    const names = new Set(files.map((f) => f.name + f.size));
-    const next = [...files, ...Array.from(chosen).filter((f) => !names.has(f.name + f.size))];
-    setFiles(next);
+  // With sample people in the book, importing real files clears them out unless told not to.
+  const [removeSample, setRemoveSample] = useState(true);
+  const clearSample = sampleCount > 0 && removeSample;
+  const run = useImportRun(() => ({ source: source.trim(), removeSample: clearSample ? '1' : '' }));
+  const { files, phase, report, error, maps, mapOpen, setMapOpen, busy, send, remove, setColumn } = run;
+  const add = (chosen: FileList | null) => {
+    run.add(chosen);
     if (input.current) input.current.value = '';
-    void send(next, false);
-  }
-
-  function remove(i: number) {
-    const next = files.filter((_, j) => j !== i);
-    setFiles(next);
-    setReport(null);
-    if (next.length) void send(next, false);
-    else setPhase('idle');
-  }
-
-  function setColumn(f: File, field: MappableField, column: string) {
-    const k = keyOf(f);
-    const m = { ...(maps[k] ?? {}) };
-    if (column) m[field] = column;
-    else delete m[field];
-    const next = { ...maps, [k]: m };
-    setMaps(next);
-    void send(files, false, next);
-  }
+  };
 
   const st = report?.stats;
-  const busy = phase === 'checking' || phase === 'importing';
   // The tag is checked here as it is typed (the server checks it again on Import);
   // re-reading the files when the box lost focus swallowed the click on Import.
   const tag = source.trim();
@@ -109,8 +56,28 @@ export default function ImportPanel({ doneHref }: { doneHref: string }) {
         <a href="/help/export" target="_blank" rel="noreferrer">
           How to export them
         </a>
+        , or follow the{' '}
+        <Link href={guideHref} scroll={false} prefetch={false}>
+          guided import
+        </Link>
+        .
       </p>
       <hr className="card-divider" />
+
+      {phase !== 'done' && sampleCount > 0 && (
+        <label className="import-sample">
+          <input
+            type="checkbox"
+            checked={removeSample}
+            disabled={busy}
+            onChange={(e) => {
+              setRemoveSample(e.target.checked);
+              if (files.length) void send(files, false, { fields: { source: source.trim(), removeSample: e.target.checked ? '1' : '' } });
+            }}
+          />{' '}
+          Remove the {sampleCount === 1 ? 'sample person' : `${sampleCount.toLocaleString()} sample people`} first
+        </label>
+      )}
 
       {phase !== 'done' && (
         <label
@@ -171,7 +138,7 @@ export default function ImportPanel({ doneHref }: { doneHref: string }) {
                     ? `${r.label}, ${contacts(r.count ?? 0)}, tagged “${tag && !tagError ? normalizeTag(tag) : r.source}”`
                     : r?.headers?.length && /name column/.test(r.error ?? '')
                       ? 'No name column found. Choose which column holds the name, below.'
-                      : r?.error ?? kb(f.size)}
+                      : r?.error ?? fileSize(f.size)}
                 </span>
                 {phase !== 'done' && !busy && (
                   <button type="button" className="photo-remove" onClick={() => remove(i)} aria-label={`Remove ${f.name}`}>
@@ -248,40 +215,103 @@ export default function ImportPanel({ doneHref }: { doneHref: string }) {
 
       {canImport && (
         <p className="import-actions">
-          <button type="button" className="btn btn-done" onClick={() => send(files, true)}>
+          <button type="button" className="btn btn-done" onClick={() => void send(files, true)}>
             Import {st!.inserted > 0 ? `${st!.inserted.toLocaleString()} new` : ''}
             {st!.inserted > 0 && st!.mergedIntoExisting > 0 ? ', ' : ''}
             {st!.mergedIntoExisting > 0 ? `update ${st!.mergedIntoExisting.toLocaleString()}` : ''}
           </button>
-          <span className="drop-sub">A copy of your database is saved first, in the backups folder next to it.</span>
+          <span className="drop-sub">
+            A copy of the book is saved first, in{' '}
+            <Link href={backupsHref} scroll={false} prefetch={false}>
+              Backups
+            </Link>
+            .
+          </span>
         </p>
       )}
 
       {phase === 'done' && report?.written && (
-        <div className="import-done">
-          <p className="import-status is-ok">
-            Imported: {report.written.inserted.toLocaleString()} new, {report.written.updated.toLocaleString()} updated.
-          </p>
-          {report.backup && <p className="drop-sub">Backup: {report.backup}</p>}
-          <p className="import-actions">
-            <Link href={doneHref} scroll={false} className="btn btn-done">
-              Done
-            </Link>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setFiles([]);
-                setMaps({});
-                setMapOpen({});
-                setReport(null);
-                setPhase('idle');
-              }}
-            >
-              Import more
+        <ImportDone
+          key={report.backup ?? 'no-backup'}
+          written={report.written}
+          backup={report.backup ?? null}
+          doneHref={doneHref}
+          backupsHref={backupsHref}
+          tidyHref={tidyHref}
+          onMore={run.reset}
+        />
+      )}
+    </div>
+  );
+}
+
+// After an import: what was written, and "Undo this import", which puts back
+// the copy saved just before it (the backups sheet keeps that copy too).
+function ImportDone({
+  written,
+  backup,
+  doneHref,
+  backupsHref,
+  tidyHref,
+  onMore,
+}: {
+  written: { inserted: number; updated: number };
+  backup: string | null;
+  doneHref: string;
+  backupsHref: string;
+  tidyHref: string;
+  onMore: () => void;
+}) {
+  const [undone, undo, undoing] = useActionState<BackupResult, FormData>(backupAction, null);
+  const name = backup?.split(/[\\/]/).pop() ?? null;
+  return (
+    <div className="import-done">
+      {undone?.ok ? (
+        <p className="import-status is-ok" role="status">
+          {undone.message}
+        </p>
+      ) : (
+        <p className="import-status is-ok">
+          Imported: {written.inserted.toLocaleString()} new, {written.updated.toLocaleString()} updated.
+        </p>
+      )}
+      {undone && !undone.ok && (
+        <p className="import-status is-bad" role="alert">
+          {undone.message}
+        </p>
+      )}
+      {name && !undone?.ok && (
+        <p className="drop-sub">
+          The book as it was just before is saved in{' '}
+          <Link href={backupsHref} scroll={false} prefetch={false}>
+            Backups
+          </Link>
+          .
+        </p>
+      )}
+      <div className="import-actions">
+        <Link href={doneHref} scroll={false} className="btn btn-done">
+          Done
+        </Link>
+        {name && !undone?.ok && (
+          <form action={undo}>
+            <input type="hidden" name="op" value="undo" />
+            <input type="hidden" name="name" value={name} />
+            <button type="submit" className="btn" disabled={undoing}>
+              Undo this import
             </button>
-          </p>
-        </div>
+          </form>
+        )}
+        <button type="button" className="btn" onClick={onMore}>
+          Import more
+        </button>
+      </div>
+      {!undone?.ok && (
+        <p className="drop-sub">
+          <Link href={tidyHref} scroll={false} prefetch={false}>
+            Look for duplicates and tidy names →
+          </Link>
+        </p>
       )}
     </div>
   );

@@ -34,6 +34,17 @@ function upload(files: string[], extra: Record<string, string> = {}, headers: Re
 }
 
 describe('POST /api/import', () => {
+  it('removes the sample people in the same write when asked', async () => {
+    const { loadSamplePeople, sampleCount } = await import('../../src/lib/sample');
+    loadSamplePeople();
+    const dry = (await (await upload(['apple-contacts.vcf'], { removeSample: '1' })).json()) as ImportReport;
+    expect(dry.after).toBe(2);
+    expect(sampleCount()).toBe(15);
+    await upload(['apple-contacts.vcf'], { apply: '1', removeSample: '1' });
+    expect(sampleCount()).toBe(0);
+    expect(countContacts()).toBe(2);
+  });
+
   it('dry-runs by default and writes nothing', async () => {
     const res = await upload(['google-contacts.vcf', 'linkedin-Connections.csv']);
     expect(res.status).toBe(200);
@@ -56,7 +67,7 @@ describe('POST /api/import', () => {
     expect(r.applied).toBe(true);
     expect(r.written).toEqual({ inserted: 1, updated: 1 });
     expect(r.backup && existsSync(r.backup)).toBe(true);
-    expect(readdirSync(join(dir, 'backups')).length).toBe(2);
+    expect(readdirSync(join(dir, 'backups')).filter((f) => f.endsWith('.db')).length).toBe(2);
     expect(listContacts().find((c) => c.full_name === 'Ada Lovelace')!.sources).toBe('linkedin,phone');
   });
 
@@ -120,7 +131,7 @@ describe('backups', () => {
     try {
       await upload(['google-contacts.vcf'], { apply: '1' });
       await upload(['linkedin-Connections.csv'], { apply: '1' });
-      const names = readdirSync(join(dir, 'backups'));
+      const names = readdirSync(join(dir, 'backups')).filter((f) => f.endsWith('.db'));
       expect(names.sort()).toEqual(['contacts-20261104-180800.db', 'contacts-20261104-180800b.db']);
     } finally {
       vi.useRealTimers();

@@ -1,12 +1,19 @@
 import Link from 'next/link';
 import type { Contact } from '@/lib/contacts';
+import type { Sheet } from '@/lib/context';
 import CardEdit, { CARD_FORM_ID } from './CardEdit';
 import CardView from './CardView';
 import DeleteButton from './DeleteButton';
+import BackupsPanel, { type BackupRow, type UndoImport } from './BackupsPanel';
+import ExportPanel from './ExportPanel';
 import ImportPanel from './ImportPanel';
+import TidyPanel from './TidyPanel';
+import GuidePanel, { type GuideService } from './GuidePanel';
+import AboutPanel from './AboutPanel';
+import type { TidyData } from '@/lib/cleanup/sheet';
 import Silhouette from './Silhouette';
 
-export type CardMode = 'empty' | 'missing' | 'view' | 'edit' | 'new' | 'import';
+export type CardMode = 'empty' | 'welcome' | 'missing' | 'view' | 'edit' | 'new' | Sheet;
 
 type Action = (fd: FormData) => void | Promise<void>;
 
@@ -15,6 +22,16 @@ type Action = (fd: FormData) => void | Promise<void>;
 export default function CardPane({
   mode,
   importHref,
+  backupsHref,
+  sampleCount,
+  loadSample,
+  backups,
+  exporting,
+  tidy,
+  tidyHref,
+  guide,
+  guideHref,
+  about,
   contact,
   listHref,
   viewHref,
@@ -25,6 +42,16 @@ export default function CardPane({
 }: {
   mode: CardMode;
   importHref: string;
+  backupsHref: string;
+  sampleCount: number;
+  loadSample: Action;
+  backups: { rows: BackupRow[]; undo: UndoImport | null; total: string; folder: string | null } | null;
+  exporting: { scope: string; count: number; total: number; qs: string; allHref: string | null } | null;
+  tidy: { data: TidyData; hrefFor: Record<string, string> } | null;
+  tidyHref: string;
+  guide: GuideService[] | null;
+  guideHref: string;
+  about: { version: string; database: string; backups: string | null } | null;
   contact: Contact | null;
   listHref: string;
   viewHref: string;
@@ -78,11 +105,73 @@ export default function CardPane({
       );
       break;
     case 'import':
-      body = <ImportPanel doneHref={listHref} />;
+      body = <ImportPanel doneHref={listHref} backupsHref={backupsHref} tidyHref={tidyHref} guideHref={guideHref} sampleCount={sampleCount} />;
       footer = (
         <Link href={listHref} scroll={false} prefetch={false} className="btn">
           Close
         </Link>
+      );
+      break;
+    case 'about':
+      body = about && <AboutPanel {...about} />;
+      footer = (
+        <Link href={listHref} scroll={false} prefetch={false} className="btn">
+          Close
+        </Link>
+      );
+      break;
+    case 'guide':
+      body = guide && <GuidePanel services={guide} importHref={importHref} tidyHref={tidyHref} />;
+      footer = (
+        <Link href={listHref} scroll={false} prefetch={false} className="btn">
+          Close
+        </Link>
+      );
+      break;
+    case 'tidy':
+      body = tidy && <TidyPanel {...tidy} />;
+      footer = (
+        <Link href={listHref} scroll={false} prefetch={false} className="btn">
+          Close
+        </Link>
+      );
+      break;
+    case 'export':
+      body = exporting && <ExportPanel {...exporting} />;
+      footer = (
+        <Link href={listHref} scroll={false} prefetch={false} className="btn">
+          Close
+        </Link>
+      );
+      break;
+    case 'backups':
+      body = backups && <BackupsPanel {...backups} />;
+      footer = (
+        <Link href={listHref} scroll={false} prefetch={false} className="btn">
+          Close
+        </Link>
+      );
+      break;
+    case 'welcome':
+      body = (
+        <div className="card card-blank welcome">
+          <Silhouette />
+          <h2 className="welcome-title">Your address book is empty</h2>
+          <p className="card-blank-text">Everything stays on this computer.</p>
+          <div className="welcome-actions">
+            <Link href={guideHref} scroll={false} prefetch={false} className="btn btn-done">
+              Bring in my contacts…
+            </Link>
+            <form action={loadSample}>
+              <button type="submit" className="btn">
+                Look around with sample people
+              </button>
+            </form>
+          </div>
+          <Link href="/help/export" prefetch={false} className="quiet-link">
+            Where do I get my contacts?
+          </Link>
+        </div>
       );
       break;
     case 'missing':
@@ -110,9 +199,11 @@ export default function CardPane({
 
   return (
     <section className="card-pane" aria-label="Card">
-      <Link href={listHref} scroll={false} prefetch={false} className="back-link">
-        ‹ All Contacts
-      </Link>
+      {mode !== 'welcome' && (
+        <Link href={listHref} scroll={false} prefetch={false} className="back-link">
+          ‹ All Contacts
+        </Link>
+      )}
       <div className="card-scroll">{body}</div>
       <footer className="card-footer">{footer}</footer>
     </section>

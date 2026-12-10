@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { proxy } from '../src/proxy';
 import nextConfig from '../next.config.mjs';
@@ -23,6 +23,16 @@ describe('proxy', () => {
     expect(passes(send('/', { method: 'POST', headers: { ...action, origin: 'http://localhost:3000' } }))).toBe(true);
   });
 
+  it('refuses reads of the API from other sites', () => {
+    for (const path of ['/api/export?format=csv', '/api/vcard/1', '/api/contacts', '/api/photo/1']) {
+      expect(send(path, { headers: { 'sec-fetch-site': 'cross-site' } }).status, path).toBe(403);
+      expect(send(path, { headers: { 'sec-fetch-site': 'same-site' } }).status, path).toBe(403);
+      expect(passes(send(path, { headers: { 'sec-fetch-site': 'same-origin' } })), path).toBe(true);
+    }
+    // Pages may still be opened from a link on another site.
+    expect(passes(send('/', { headers: { 'sec-fetch-site': 'cross-site' } }))).toBe(true);
+  });
+
   it('refuses an import over the limit before reading its body', async () => {
     const res = send('/api/import', { method: 'POST', headers: { origin: 'http://localhost:3000', 'content-length': String(2 * 1024 ** 3) } });
     expect(res.status).toBe(413);
@@ -45,3 +55,29 @@ describe('frame protection', () => {
     expect(re.test('/api/photo/12')).toBe(false);
   });
 });
+
+describe('content policy', () => {
+  it('lets a production page connect only to itself and GitHub (for the update check)', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    try {
+      const rules = await nextConfig.headers!();
+      const csp = rules.find((r) => r.source === '/')!.headers.find((h) => h.key === 'Content-Security-Policy')!.value;
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).toContain("connect-src 'self' https://api.github.com");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('leaves connections alone while developing (live reload needs its own)', async () => {
+    vi.stubEnv('NODE_ENV', 'development');
+    try {
+      const rules = await nextConfig.headers!();
+      const csp = rules.find((r) => r.source === '/')!.headers.find((h) => h.key === 'Content-Security-Policy')!.value;
+      expect(csp).toBe("frame-ancestors 'none'");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+

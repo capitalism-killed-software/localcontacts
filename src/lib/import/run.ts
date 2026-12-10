@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync } from 'node:fs';
+import { bulkWrite } from '../backups';
 import { dbPath, getDb } from '../db';
 import { csvHeader, decodeFile, detect, unknownHint } from './detect';
 import { defaultSource, parseText } from './index';
@@ -22,6 +22,7 @@ export type FileReport = {
   label?: string;
   count?: number;
   source?: string;
+  detected?: string; // the group the file itself suggests, even when a tag was given for it
   warnings: string[];
   error?: string;
   headers?: string[]; // a generic CSV's columns, so the page can offer mapping
@@ -39,7 +40,13 @@ export type ImportReport = {
   backup: string | null;
 };
 
-export type ImportOptions = { apply?: boolean; tagOnly?: boolean; backup?: boolean };
+// removeSample: delete the sample people (cards tagged only "sample") in the same
+// backed-up write, before the import's own changes.
+export type ImportOptions = { apply?: boolean; tagOnly?: boolean; backup?: boolean; removeSample?: boolean };
+
+// The tag of the made-up sample people (src/lib/sample.ts). Real contacts are
+// never merged into them.
+const SAMPLE_TAG = 'sample';
 
 function readFiles(files: ImportFile[]): { reports: FileReport[]; batches: Batch[] } {
   const reports: FileReport[] = [];
@@ -63,6 +70,7 @@ function readFiles(files: ImportFile[]): { reports: FileReport[]; batches: Batch
         label: FORMAT_LABELS[format],
         count: res.contacts.length,
         source,
+        detected: defaultSource(format, res.sourceHint),
         warnings: note ? [note, ...res.warnings] : res.warnings,
         headers,
       });
@@ -73,26 +81,8 @@ function readFiles(files: ImportFile[]): { reports: FileReport[]; batches: Batch
   return { reports, batches };
 }
 
-// Local time, as the user reads it when picking a backup: 20261104-180800.
-const stamp = (d = new Date()) => {
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-};
-
-// A consistent copy of the database next to it, in data/backups/.
-export function backupDatabase(): string | null {
-  const path = dbPath();
-  if (path === ':memory:') return null;
-  const dir = join(dirname(path), 'backups');
-  mkdirSync(dir, { recursive: true });
-  const base = join(dir, `contacts-${stamp()}`);
-  // A second backup in the same second gets a letter (…-180800b.db), which sorts after the first.
-  const letters = 'bcdefghijklmnopqrstuvwxy';
-  let target = `${base}.db`;
-  for (let n = 0; existsSync(target); n++) target = `${base}${n < letters.length ? letters[n] : `z${n}`}.db`;
-  getDb().exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
-  return target;
-}
+// Backups live in src/lib/backups.ts; re-exported for the scripts that import them from here.
+export { backupDatabase } from '../backups';
 
 export function runImport(files: ImportFile[], opts: ImportOptions = {}): ImportReport {
   const country = defaultCountry();
@@ -118,53 +108,61 @@ export function runImport(files: ImportFile[], opts: ImportOptions = {}): Import
        FROM contacts`
     )
     .all() as unknown as ExistingRow[];
-  const { rows, stats } = planMerge(existing, batches, { tagOnly: opts.tagOnly, country });
+  // Sample people are left out of matching, so a real "Sam Rivera" never merges
+  // into a made-up one (loading the sample itself still merges within it).
+  const allSample = batches.every((b) => b.source === SAMPLE_TAG);
+  const targets = allSample ? existing : existing.filter((r) => r.sources !== SAMPLE_TAG);
+  const { rows, stats } = planMerge(targets, batches, { tagOnly: opts.tagOnly, country });
+  const sampleCards = existing.length - targets.length;
   const report: ImportReport = {
-    ok: true, files: reports, stats, before, after: before + stats.inserted, country, applied: false, written: null, backup: null,
+    ok: true, files: reports, stats, before, after: before + stats.inserted - (opts.removeSample ? sampleCards : 0),
+    country, applied: false, written: null, backup: null,
   };
   if (!opts.apply) return report;
 
-  if (opts.backup !== false && rows.some((r) => r.id === null || r.dirty)) report.backup = backupDatabase();
-
-  const insert = db.prepare(`
-    INSERT INTO contacts (full_name, title, company, email, phone, alt_emails, alt_phones, urls,
-                          notes, connected_on, last_contacted, industry, sources)
-    VALUES (@full_name, @title, @company, @email, @phone, @alt_emails, @alt_phones, @urls,
-            @notes, @connected_on, @last_contacted, @industry, @sources)
-  `);
-  const update = db.prepare(`
-    UPDATE contacts SET
-      full_name = @full_name, title = @title, company = @company, email = @email, phone = @phone,
-      alt_emails = @alt_emails, alt_phones = @alt_phones, urls = @urls, notes = @notes,
-      connected_on = @connected_on, last_contacted = @last_contacted, industry = @industry, sources = @sources,
-      updated_at = datetime('now')
-    WHERE id = @id
-  `);
-  const photo = db.prepare(`UPDATE contacts SET photo = ?, photo_type = ? WHERE id = ?`);
-
-  let inserted = 0;
-  let updated = 0;
-  db.exec('BEGIN');
-  try {
-    for (const r of rows) {
-      let id = r.id;
-      if (id === null) {
-        id = Number(insert.run(recToColumns(r)).lastInsertRowid);
-        inserted++;
-      } else if (r.dirty) {
-        update.run({ id, ...recToColumns(r) });
-        updated++;
-      } else continue;
-      if (r.photo) photo.run(r.photo.data, r.photo.type, id);
-    }
-    db.exec('COMMIT');
-  } catch (err) {
-    db.exec('ROLLBACK');
-    throw err;
-  }
-  if (dbPath() !== ':memory:') db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+  const removeSample = !!opts.removeSample && sampleCards > 0;
+  const changes = removeSample || rows.some((r) => r.id === null || r.dirty);
+  const detail = files.map((f) => f.name).join(', ');
+  const { result, backup } = bulkWrite(
+    'import',
+    detail,
+    (tx) => {
+      const insert = tx.prepare(`
+        INSERT INTO contacts (full_name, title, company, email, phone, alt_emails, alt_phones, urls,
+                              notes, connected_on, last_contacted, industry, sources)
+        VALUES (@full_name, @title, @company, @email, @phone, @alt_emails, @alt_phones, @urls,
+                @notes, @connected_on, @last_contacted, @industry, @sources)
+      `);
+      const update = tx.prepare(`
+        UPDATE contacts SET
+          full_name = @full_name, title = @title, company = @company, email = @email, phone = @phone,
+          alt_emails = @alt_emails, alt_phones = @alt_phones, urls = @urls, notes = @notes,
+          connected_on = @connected_on, last_contacted = @last_contacted, industry = @industry, sources = @sources,
+          updated_at = datetime('now')
+        WHERE id = @id
+      `);
+      const photo = tx.prepare(`UPDATE contacts SET photo = ?, photo_type = ? WHERE id = ?`);
+      let inserted = 0;
+      let updated = 0;
+      if (removeSample) tx.prepare('DELETE FROM contacts WHERE sources = ?').run(SAMPLE_TAG);
+      for (const r of rows) {
+        let id = r.id;
+        if (id === null) {
+          id = Number(insert.run(recToColumns(r)).lastInsertRowid);
+          inserted++;
+        } else if (r.dirty) {
+          update.run({ id, ...recToColumns(r) });
+          updated++;
+        } else continue;
+        if (r.photo) photo.run(r.photo.data, r.photo.type, id);
+      }
+      return { inserted, updated };
+    },
+    { backup: opts.backup !== false && changes }
+  );
+  report.backup = backup;
+  report.written = result;
   report.applied = true;
-  report.written = { inserted, updated };
   report.after = count();
   return report;
 }

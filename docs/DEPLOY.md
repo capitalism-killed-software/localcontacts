@@ -31,15 +31,22 @@ npx next telemetry disable
 
 ## 2. With Docker (home server, NAS, any Linux box)
 
-The repo ships a `Dockerfile` and a `docker-compose.yml`. The container binds to
-`127.0.0.1:3000` on the host, so nothing outside the machine can reach it until you
-decide how (section 3).
+Each release is published as a ready-made image for Intel and ARM machines,
+`ghcr.io/capitalism-killed-software/localcontacts`, tagged with its version (`1.1.0`), its
+minor and major versions (`1.1`, `1`) and `latest`. The `docker-compose.yml` in the repo uses
+`:1`, which follows every 1.x release. The container binds to `127.0.0.1:3000` on the host, so
+nothing outside the machine can reach it until you decide how (section 3).
+
+All you need is the compose file:
 
 ```bash
-git clone https://github.com/capitalism-killed-software/localcontacts.git
-cd localcontacts
-docker compose up -d --build
+mkdir localcontacts && cd localcontacts
+curl -fsSLO https://raw.githubusercontent.com/capitalism-killed-software/localcontacts/main/docker-compose.yml
+docker compose up -d
 ```
+
+To build the image yourself instead, clone the repo, replace the `image:` line in
+`docker-compose.yml` with `build: .`, and run `docker compose up -d --build`.
 
 Your database is the `./data` folder next to the compose file, and `./imports` is mounted
 into the container for exports you want to import:
@@ -53,9 +60,11 @@ docker compose exec localcontacts npm run import -- --apply imports/contacts.vcf
 Update to a newer version:
 
 ```bash
-git pull
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
+
+(If you build it yourself: `git pull`, then `docker compose up -d --build`.)
 
 The schema migrates itself on start, so an older database just works.
 
@@ -121,7 +130,14 @@ options if the server holds other sensitive things.
 Every import that adds or changes a card (from the import page or `npm run import -- --apply`),
 and every clean-up script run with `--apply`, first saves a consistent copy of the database to
 `data/backups/contacts-<date>-<time>.db`, in local time; a second backup in the same second gets
-a letter (`…-180800b.db`) so the names sort in order. Delete old ones whenever you like.
+a letter (`…-180800b.db`) so the names sort in order. Beside each one, a `.json` file of the same
+name records why it was taken (`import`, `merge`, `names`, `industries`, `sample` or `restore`),
+the files involved, and how many cards the book had.
+
+**More → Backups…** in the book lists them, restores any of them and deletes the ones you no
+longer want. A restore first saves the book as it is (as a `restore` backup), then puts the
+backup's cards back in one step on the running app, so nothing needs stopping and card numbers
+are never reused. Deleting the files by hand works too.
 
 Inside Docker the clock is UTC unless you give the container your time zone: uncomment the `TZ`
 line under `environment:` in `docker-compose.yml` (for example `- TZ=Europe/London`).
@@ -135,8 +151,10 @@ sqlite3 data/contacts.db ".backup backups/contacts-$(date +%F).db"
 ```
 
 With Docker, run the same inside the container
-(`docker compose exec localcontacts sqlite3 …`) or stop it first. Restoring is copying the
-file back.
+(`docker compose exec localcontacts sqlite3 …`) or stop it first. To restore one of your own
+copies, stop the app and copy the file back over `data/contacts.db`, or put it in
+`data/backups/` named like the others (`contacts-20261104-180800.db`) and restore it from the
+Backups sheet.
 
 ## 6. Install it as an app
 
